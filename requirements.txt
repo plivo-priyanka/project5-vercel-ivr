@@ -1,0 +1,5 @@
+flask
+plivo
+psycopg2-binary
+redis
+python-dotenv
