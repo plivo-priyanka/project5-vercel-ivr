@@ -17,7 +17,7 @@ def get_db():
 
 def get_redis():
     """Get Redis connection."""
-    return redis.from_url(os.getenv("KV_URL"))
+    return redis.from_url(os.getenv("KV_REDIS_URL"))
 
 
 def init_db():
@@ -69,6 +69,13 @@ def health():
 def setup_db():
     try:
         init_db()
+        # Clean up old data with leading spaces
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("UPDATE call_logs SET caller_number = TRIM(caller_number), called_number = TRIM(called_number)")
+        conn.commit()
+        cur.close()
+        conn.close()
         return jsonify({"message": "Table created successfully"})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -111,7 +118,7 @@ def call_history(phone_number):
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, caller_number, called_number, call_status, created_at FROM call_logs WHERE caller_number = %s ORDER BY created_at DESC",
+        "SELECT id, caller_number, called_number, call_status, created_at FROM call_logs WHERE TRIM(caller_number) = %s ORDER BY created_at DESC",
         (phone_number,)
     )
     rows = cur.fetchall()
@@ -163,8 +170,8 @@ def update_session():
 
 @app.route("/api/answer", methods=["GET", "POST"])
 def answer_call():
-    caller = request.form.get("From", "unknown")
-    called = request.form.get("To", "unknown")
+    caller = request.form.get("From", "unknown").strip()
+    called = request.form.get("To", "unknown").strip()
     base_url = request.url_root.rstrip("/")
 
     # Store session in Redis
@@ -186,6 +193,19 @@ def answer_call():
     except Exception:
         pass
 
+    # Step 1: Wait for call to fully connect, then redirect to menu
+    response = plivoxml.ResponseElement()
+    response.add(plivoxml.WaitElement(length=5))
+    response.add(plivoxml.SpeakElement("Welcome to Acme Corp."))
+    response.add(plivoxml.RedirectElement(f"{base_url}/api/menu"))
+
+    return str(response.to_string()), 200, {"Content-Type": "application/xml"}
+
+
+@app.route("/api/menu", methods=["GET", "POST"])
+def menu():
+    base_url = request.url_root.rstrip("/")
+
     response = plivoxml.ResponseElement()
     get_digits = plivoxml.GetDigitsElement(
         action=f"{base_url}/api/handle-input",
@@ -195,7 +215,7 @@ def answer_call():
         retries=1,
     )
     get_digits.add(plivoxml.SpeakElement(
-        "Welcome to Acme Corp. Press 1 for Sales. Press 2 for Support. Press 3 to hear your caller I D."
+        "Press 1 for Sales. Press 2 for Support. Press 3 to hear your caller I D."
     ))
     response.add(get_digits)
     response.add(plivoxml.SpeakElement("We didn't receive any input. Goodbye."))
@@ -205,8 +225,8 @@ def answer_call():
 
 @app.route("/api/handle-input", methods=["GET", "POST"])
 def handle_input():
-    digit = request.form.get("Digits", "")
-    caller = request.form.get("From", "unknown")
+    digit = request.form.get("Digits", "").strip()
+    caller = request.form.get("From", "unknown").strip()
     base_url = request.url_root.rstrip("/")
 
     response = plivoxml.ResponseElement()
@@ -245,11 +265,11 @@ def _update_call_status(caller, status):
         conn = get_db()
         cur = conn.cursor()
         cur.execute(
-            "UPDATE call_logs SET call_status = %s WHERE id = (SELECT id FROM call_logs WHERE caller_number = %s ORDER BY created_at DESC LIMIT 1)",
+            "UPDATE call_logs SET call_status = %s WHERE id = (SELECT id FROM call_logs WHERE TRIM(caller_number) = %s ORDER BY created_at DESC LIMIT 1)",
             (status, caller)
         )
         conn.commit()
         cur.close()
         conn.close()
-    except Exception:
-        pass
+    except Exception as e:
+        app.logger.error(f"Failed to update call status: {e}")
